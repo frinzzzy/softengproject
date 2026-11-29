@@ -471,20 +471,83 @@ app.get('/api/session/scan/:qr_token', async (req, res) => {
   }
 });
 
+/// TEST ONLY: manual table entry para makapasok sa ordering kahit walang
+/// camera/QR. Tinatanggap ang table number o table id, gumagawa (o gumagamit)
+/// ng active session, at nagbabalik ng table session token. Tanggalin ito
+/// pagkatapos ng testing.
 app.post('/api/v1/dev/force-active-session', async (req, res) => {
-  const { table_id } = req.body;
-  if (!table_id) {
-    return res.status(400).json({ success: false, message: 'table_id is required.' });
+  const { table_id, table_number } = req.body || {};
+  const lookup = table_number ?? table_id;
+  if (lookup == null || !Number.isSafeInteger(Number(lookup)) || Number(lookup) <= 0) {
+    return res.status(400).json({
+      success: false,
+      message: 'table_number or table_id is required.'
+    });
   }
+
   try {
-    const sessionRes = await pool.query(
-      "INSERT INTO table_sessions (table_id, session_status, last_active_at) VALUES ($1::int, 'ACTIVE', CURRENT_TIMESTAMP) RETURNING id",
-      [Number(table_id)]
+    const tableRes = await pool.query(
+      `SELECT id, table_number, qr_token
+         FROM tables
+        WHERE table_number = $1::int OR id = $1::int
+        ORDER BY (table_number = $1::int) DESC
+        LIMIT 1`,
+      [Number(lookup)]
     );
+    if (tableRes.rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: `Table ${lookup} not found.`
+      });
+    }
+
+    const table = tableRes.rows[0];
+    const activeRes = await pool.query(
+      `SELECT id
+         FROM table_sessions
+        WHERE table_id = $1::int
+          AND UPPER(session_status) IN ('ACTIVE', 'OPEN')
+        ORDER BY id DESC
+        LIMIT 1`,
+      [table.id]
+    );
+
+    let sessionId;
+    if (activeRes.rows.length > 0) {
+      sessionId = activeRes.rows[0].id;
+      await pool.query(
+        `UPDATE table_sessions
+            SET last_active_at = CURRENT_TIMESTAMP
+          WHERE id = $1::int`,
+        [sessionId]
+      );
+    } else {
+      const sessionRes = await pool.query(
+        `INSERT INTO table_sessions (table_id, session_status, last_active_at)
+         VALUES ($1::int, 'ACTIVE', CURRENT_TIMESTAMP)
+         RETURNING id`,
+        [table.id]
+      );
+      sessionId = sessionRes.rows[0].id;
+    }
+
     return res.status(200).json({
       success: true,
-      message: 'Active session forced successfully.',
-      session_id: sessionRes.rows[0].id
+      message: 'Test table session ready.',
+      table_id: table.id,
+      table_number: table.table_number,
+      qr_token: table.qr_token,
+      session_id: sessionId,
+      session_token: jwt.sign(
+        {
+          purpose: 'table_session',
+          session_id: sessionId,
+          table_id: table.id,
+          channel: 'DINE_IN'
+        },
+        JWT_SECRET,
+        { expiresIn: '12h' }
+      )
     });
   } catch (error) {
     console.error('Force active session error:', error.message);
