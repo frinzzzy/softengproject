@@ -124,17 +124,31 @@ const createOrder = async (req, res) => {
         notes
     } = req.body || {};
 
-    // Kapag verified Google session, server-side ang table/session/customer —
-    // hindi puwedeng i-spoof ng client ang table_id o identity.
+    // Ang table/session ay server-side mula sa verified session token — hindi
+    // puwedeng i-spoof ng client. Optional ang customer identity para sa
+    // manual/guest table orders; required pa rin ito sa virtual takeout.
     const onlineSession = req.customerSession || null;
 
-    // Login-first flow: bawat order ay kailangang may verified Google customer.
-    if (!onlineSession || !Number.isSafeInteger(Number(onlineSession.customerId)) ||
-        Number(onlineSession.customerId) <= 0) {
+    if (!onlineSession) {
         return res.status(401).json({
             success: false,
             code: 'AUTH_REQUIRED',
-            message: 'Google Sign-In is required before placing an order.'
+            message: 'A valid table session is required before placing an order.'
+        });
+    }
+
+    const sessionCustomerId = Number(onlineSession.customerId);
+    const hasCustomer =
+        Number.isSafeInteger(sessionCustomerId) && sessionCustomerId > 0;
+    const isVirtualTakeout =
+        String(onlineSession.channel || '').toUpperCase() === 'TAKEOUT' ||
+        String(onlineSession.fulfillmentType || '').toUpperCase() === 'TAKEOUT';
+
+    if (isVirtualTakeout && !hasCustomer) {
+        return res.status(401).json({
+            success: false,
+            code: 'AUTH_REQUIRED',
+            message: 'Takeout orders require a verified customer session.'
         });
     }
 
@@ -142,7 +156,7 @@ const createOrder = async (req, res) => {
     const sessionId = onlineSession.sessionId;
     const parentOrderId = parent_order_id == null ? null : Number(parent_order_id);
     const isAdditional = is_additional_order === true;
-    const customerId = Number(onlineSession.customerId);
+    const customerId = hasCustomer ? sessionCustomerId : null;
     // Virtual table (legacy takeout) -> forced TAKEOUT.
     // Physical table (QR scan) -> ang checkout ang pumili ng DINE_IN / TAKEOUT.
     const fulfillmentType = onlineSession.fulfillmentType === 'TAKEOUT'

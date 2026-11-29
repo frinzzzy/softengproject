@@ -331,9 +331,8 @@ const customerIdentitySignIn = async (req, res) => {
 /// Middleware para sa customer orders.
 /// - Virtual table (legacy takeout): i-override ang table/session/customer at
 ///   forced TAKEOUT — pinapanatili ang lumang paggawi.
-/// - Physical table (bagong QR flow): kung may customer_id ang session token,
-///   i-attach ang customer identity pero hayaang ang checkout ang magpili ng
-///   DINE_IN o TAKEOUT.
+/// - Physical table (manual QR flow): puwedeng walang customer identity; ang
+///   table session token pa rin ang nagpapatunay ng mesa at session.
 const attachCustomerSession = async (req, res, next) => {
     const token = getBearerToken(req.headers['authorization']);
     if (!token) return next();
@@ -370,10 +369,6 @@ const attachCustomerSession = async (req, res, next) => {
         if (tableResult.rows.length === 0) return next();
 
         const table = tableResult.rows[0];
-
-        // Physical table na walang Google identity: hayaang tanggihan ito ng
-        // createOrder na may AUTH_REQUIRED (hindi SESSION_CLOSED).
-        if (!table.is_virtual && !hasTokenCustomer) return next();
 
         const sessionResult = await pool.query(
             `SELECT id
@@ -412,7 +407,7 @@ const attachCustomerSession = async (req, res, next) => {
         }
 
         req.customerSession = {
-            customerId: tokenCustomerId,
+            customerId: hasTokenCustomer ? tokenCustomerId : null,
             tableId,
             sessionId,
             channel: String(claims.channel || 'DINE_IN').toUpperCase()

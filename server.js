@@ -365,15 +365,6 @@ app.get('/api/session/scan/:qr_token', async (req, res) => {
 
     const foundTable = tableResult.rows[0];
 
-    if (!identity) {
-      return res.status(401).json({
-        success: false,
-        code: 'GOOGLE_SIGN_IN_REQUIRED',
-        error: 'GOOGLE_SIGN_IN_REQUIRED',
-        message: 'Sign in with Google before scanning a table QR.'
-      });
-    }
-
     const sessionResult = await pool.query(
       "SELECT * FROM table_sessions WHERE table_id = $1 AND UPPER(session_status) IN ('ACTIVE', 'OPEN') ORDER BY id DESC LIMIT 1",
       [foundTable.id]
@@ -430,40 +421,44 @@ app.get('/api/session/scan/:qr_token', async (req, res) => {
       }
     }
 
-    // I-link ang Google customer sa table session. COALESCE ang ginagamit para
-    // hindi mabura ang orihinal na nag-scan kung may ibang customer na sumcan
-    // sa parehong mesa; ang bawat order ay may sariling customer_id mula sa
-    // session token ng sariling telepono.
-    await pool.query(
-      `UPDATE table_sessions
-          SET customer_id = COALESCE(customer_id, $2::int),
-              last_active_at = CURRENT_TIMESTAMP
-        WHERE id = $1::int`,
-      [session.id, identity.customerId]
-    );
+    // Optional ang Google identity. Kung may verified identity, i-link ito sa
+    // table session; kung wala, manual/guest table session pa rin ito.
+    let customer = null;
+    if (identity) {
+      // COALESCE para hindi mabura ang orihinal na nag-scan kung may ibang
+      // customer na sumcan sa parehong mesa.
+      await pool.query(
+        `UPDATE table_sessions
+            SET customer_id = COALESCE(customer_id, $2::int),
+                last_active_at = CURRENT_TIMESTAMP
+          WHERE id = $1::int`,
+        [session.id, identity.customerId]
+      );
 
-    const customerRes = await pool.query(
-      `SELECT ca.id, ca.email,
-              NULLIF(TRIM(COALESCE(cp.given_name, '') || ' ' || COALESCE(cp.family_name, '')), '') AS customer_name
-         FROM customer_accounts ca
-         LEFT JOIN customer_profiles cp ON cp.customer_id = ca.id
-        WHERE ca.id = $1::int`,
-      [identity.customerId]
-    );
+      const customerRes = await pool.query(
+        `SELECT ca.id, ca.email,
+                NULLIF(TRIM(COALESCE(cp.given_name, '') || ' ' || COALESCE(cp.family_name, '')), '') AS customer_name
+           FROM customer_accounts ca
+           LEFT JOIN customer_profiles cp ON cp.customer_id = ca.id
+          WHERE ca.id = $1::int`,
+        [identity.customerId]
+      );
+      customer = customerRes.rows[0] || null;
+    }
 
     return res.status(200).json({
       success: true,
       table_id: foundTable.id,
       table_number: foundTable.table_number,
       session_id: session.id,
-      customer: customerRes.rows[0] || null,
+      customer,
       session_token: jwt.sign(
         {
           purpose: 'table_session',
           session_id: session.id,
           table_id: foundTable.id,
           channel: 'DINE_IN',
-          customer_id: identity.customerId
+          ...(identity ? { customer_id: identity.customerId } : {})
         },
         JWT_SECRET,
         { expiresIn: '12h' }
