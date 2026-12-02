@@ -1314,9 +1314,11 @@ const processOrderPayment = async (req, res) => {
 
         if (!paymentResult.ok) {
             const statusCode = paymentResult.error === 'ORDER_NOT_FOUND' ? 404
-                : ['INVALID_PAYMENT_METHOD', 'INVALID_DISCOUNT', 'INVALID_ORDER_STATUS', 'INSUFFICIENT_PAYMENT'].includes(paymentResult.error)
-                    ? 400
-                    : 500;
+                : paymentResult.error === 'ALREADY_PAID'
+                    ? 409
+                    : ['INVALID_PAYMENT_METHOD', 'INVALID_DISCOUNT', 'INVALID_ORDER_STATUS', 'INSUFFICIENT_PAYMENT'].includes(paymentResult.error)
+                        ? 400
+                        : 500;
 
             return res.status(statusCode).json({
                 success: false,

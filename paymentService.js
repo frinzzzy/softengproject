@@ -80,9 +80,71 @@ const processOrderPayment = async ({
 
         const order = orderRes.rows[0];
 
-        if (['CANCELLED', 'DECLINED'].includes(order.order_status)) {
+        const normalizedStatus = String(order.order_status || '').toUpperCase();
+        const terminalStatuses = [
+            'PAID',
+            'COMPLETED',
+            'CLOSED',
+            'SETTLED',
+            'CANCELLED',
+            'DECLINED',
+            'REJECTED'
+        ];
+
+        if (terminalStatuses.includes(normalizedStatus)) {
             await client.query('ROLLBACK');
-            return { ok: false, error: 'INVALID_ORDER_STATUS', message: `Cannot process payment for an order with status '${order.order_status}'.` };
+            return {
+                ok: false,
+                error: normalizedStatus === 'PAID' || normalizedStatus === 'COMPLETED'
+                    ? 'ALREADY_PAID'
+                    : 'INVALID_ORDER_STATUS',
+                message: normalizedStatus === 'PAID' || normalizedStatus === 'COMPLETED'
+                    ? `Order #${orderId} is already paid/completed.`
+                    : `Cannot process payment for an order with status '${order.order_status}'.`
+            };
+        }
+
+        const existingPaymentRes = await client.query(
+            `SELECT id
+               FROM payments
+              WHERE order_id = $1::int
+                AND UPPER(status) = 'COMPLETED'
+              LIMIT 1`,
+            [orderId]
+        );
+
+        if (existingPaymentRes.rows.length > 0) {
+            await client.query('ROLLBACK');
+            return {
+                ok: false,
+                error: 'ALREADY_PAID',
+                message: `Order #${orderId} already has a completed payment.`
+            };
+        }
+
+        // Bawal ang payment sa order na hindi pa served, maliban kung may
+        // session-level bill request na — para hindi makapag-settle ng order
+        // na hindi pa dapat bayaran.
+        let billRequested = order.bill_requested_at != null;
+        if (!billRequested && order.session_id != null) {
+            const sessionBillRes = await client.query(
+                `SELECT bill_requested_at
+                   FROM table_sessions
+                  WHERE id = $1::int
+                  LIMIT 1`,
+                [order.session_id]
+            );
+            billRequested = sessionBillRes.rows.length > 0 &&
+                sessionBillRes.rows[0].bill_requested_at != null;
+        }
+
+        if (normalizedStatus !== 'SERVED' && !billRequested) {
+            await client.query('ROLLBACK');
+            return {
+                ok: false,
+                error: 'INVALID_ORDER_STATUS',
+                message: `Order #${orderId} is not served yet and has no bill request.`
+            };
         }
 
         const grossTotal = parseFloat(order.total_amount);
