@@ -122,28 +122,17 @@ const processOrderPayment = async ({
             };
         }
 
-        // Bawal ang payment sa order na hindi pa served, maliban kung may
-        // session-level bill request na — para hindi makapag-settle ng order
-        // na hindi pa dapat bayaran.
-        let billRequested = order.bill_requested_at != null;
-        if (!billRequested && order.session_id != null) {
-            const sessionBillRes = await client.query(
-                `SELECT bill_requested_at
-                   FROM table_sessions
-                  WHERE id = $1::int
-                  LIMIT 1`,
-                [order.session_id]
-            );
-            billRequested = sessionBillRes.rows.length > 0 &&
-                sessionBillRes.rows[0].bill_requested_at != null;
-        }
-
-        if (normalizedStatus !== 'SERVED' && !billRequested) {
+        // Bill request is only for generating a bill summary. Hindi ito
+        // nagbibigay ng permiso para magbayad bago ma-serve ang order.
+        // Kapag binayaran ang PENDING/PREPARING/READY order, mawawala ito sa
+        // kitchen queue dahil magiging COMPLETED agad — kaya SERVED lang ang
+        // pinapayagang i-settle.
+        if (normalizedStatus !== 'SERVED') {
             await client.query('ROLLBACK');
             return {
                 ok: false,
                 error: 'INVALID_ORDER_STATUS',
-                message: `Order #${orderId} is not served yet and has no bill request.`
+                message: `Order #${orderId} must be served before it can be paid.`
             };
         }
 
