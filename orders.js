@@ -719,7 +719,14 @@ const getOrders = async (req, res) => {
                 ca.email AS customer_email,
                 cp.given_name AS customer_given_name,
                 cp.family_name AS customer_family_name,
-                cp.avatar_url AS customer_avatar_url
+                cp.avatar_url AS customer_avatar_url,
+                pay.payment_method,
+                pay.amount_due,
+                pay.amount_paid,
+                pay.change_given,
+                pay.discount_type,
+                pay.discount_amount,
+                pay.created_at AS paid_at
             FROM orders o
             LEFT JOIN tables t ON o.table_id = t.id
             LEFT JOIN table_sessions ts ON o.session_id = ts.id
@@ -727,6 +734,20 @@ const getOrders = async (req, res) => {
             LEFT JOIN customer_profiles cp ON cp.customer_id = ca.id
             LEFT JOIN order_items oi ON o.id = oi.order_id
             LEFT JOIN menu_items m ON oi.menu_item_id = m.id
+            LEFT JOIN LATERAL (
+                SELECT p.payment_method,
+                       p.amount_due,
+                       p.amount_paid,
+                       p.change_given,
+                       p.discount_type,
+                       p.discount_amount,
+                       p.created_at
+                  FROM payments p
+                 WHERE p.order_id = o.id
+                   AND UPPER(p.status) = 'COMPLETED'
+                 ORDER BY p.created_at DESC
+                 LIMIT 1
+            ) pay ON TRUE
         `;
 
         const conditions = [];
@@ -754,7 +775,9 @@ const getOrders = async (req, res) => {
         }
 
         query += ` GROUP BY o.id, t.table_number, ts.session_status, ts.bill_requested_at, ts.closed_at,
-                          o.fulfillment_type, o.customer_id, ca.email, cp.given_name, cp.family_name, cp.avatar_url
+                          o.fulfillment_type, o.customer_id, ca.email, cp.given_name, cp.family_name, cp.avatar_url,
+                          pay.payment_method, pay.amount_due, pay.amount_paid, pay.change_given,
+                          pay.discount_type, pay.discount_amount, pay.created_at
                    ORDER BY o.created_at DESC;`;
 
         const { rows } = await pool.query(query, values);
