@@ -122,17 +122,16 @@ const processOrderPayment = async ({
             };
         }
 
-        // Bill request is only for generating a bill summary. Hindi ito
-        // nagbibigay ng permiso para magbayad bago ma-serve ang order.
-        // Kapag binayaran ang PENDING/PREPARING/READY order, mawawala ito sa
-        // kitchen queue dahil magiging COMPLETED agad — kaya SERVED lang ang
-        // pinapayagang i-settle.
-        if (normalizedStatus !== 'SERVED') {
+        // Decoupled payment: pwedeng magbayad kahit PENDING/PREPARING/READY
+        // pa ang order. Ang kitchen status ay hindi dapat ma-overwrite ng
+        // payment — ang bayad lang ang mako-complete, hindi ang pagluluto.
+        const payableStatuses = ['PENDING', 'PREPARING', 'READY', 'SERVED', 'NEW'];
+        if (!payableStatuses.includes(normalizedStatus)) {
             await client.query('ROLLBACK');
             return {
                 ok: false,
                 error: 'INVALID_ORDER_STATUS',
-                message: `Order #${orderId} must be served before it can be paid.`
+                message: `Cannot process payment for an order with status '${order.order_status}'.`
             };
         }
 
@@ -174,28 +173,38 @@ const processOrderPayment = async ({
             'COMPLETED'
         ]);
 
+        // Kapag SERVED na, pwede nang tapusin ang order. Pero kung hindi pa
+        // served, panatilihin ang kitchen status (PENDING/PREPARING/READY)
+        // kahit bayad na — para hindi ito mawala sa queue.
+        const nextOrderStatus = normalizedStatus === 'SERVED'
+            ? 'COMPLETED'
+            : normalizedStatus;
+
         const updatedOrderRes = await client.query(
             `UPDATE orders 
-             SET order_status = 'COMPLETED', 
-                 total_amount = $1::numeric 
-             WHERE id = $2::int 
+             SET order_status = $1, 
+                 total_amount = $2::numeric 
+             WHERE id = $3::int 
              RETURNING *`,
-            [netTotal, orderId]
+            [nextOrderStatus, netTotal, orderId]
         );
 
         const updatedOrder = updatedOrderRes.rows[0];
 
         if (order.session_id) {
-            const remainingOrders = await client.query(
+            // Bilangin lahat ng session orders — kasama ang kasalukuyan.
+            // Kung PENDING pa ito, active pa rin ito kaya hindi magsasara
+            // ang session. Magsasara lang kapag wala nang active na order.
+            const activeOrders = await client.query(
                 `SELECT COUNT(*) AS count
                  FROM orders
                  WHERE session_id = $1::int
-                   AND id != $2::int
-                   AND (order_status IN ('PENDING', 'PREPARING', 'READY', 'SERVED', 'NEW') AND order_status NOT IN ('CANCELLED', 'DECLINED', 'COMPLETED'))`,
-                [order.session_id, orderId]
+                   AND UPPER(order_status) NOT IN
+                       ('PAID', 'COMPLETED', 'CLOSED', 'SETTLED', 'CANCELLED', 'DECLINED', 'REJECTED')`,
+                [order.session_id]
             );
 
-            if (parseInt(remainingOrders.rows[0].count, 10) === 0) {
+            if (parseInt(activeOrders.rows[0].count, 10) === 0) {
                 await client.query(
                     `UPDATE table_sessions
                      SET session_status = 'CLOSED', 

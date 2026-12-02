@@ -102,11 +102,75 @@ const updateOrderStatus = async (orderId, status, declineReason) => {
             orderId
         ]);
 
-        const updatedOrder = rows[0];
+        let updatedOrder = rows[0];
+        let autoCompleted = false;
+
+        // Kapag na-serve na ang order, tingnan kung bayad na ito. Kung oo,
+        // awtomatikong i-complete para tama ang final state at history.
+        if (normalizedStatus === 'SERVED') {
+            const paidResult = await client.query(
+                `SELECT id
+                   FROM payments
+                  WHERE order_id = $1::int
+                    AND UPPER(status) = 'COMPLETED'
+                  LIMIT 1`,
+                [orderId]
+            );
+
+            if (paidResult.rows.length > 0) {
+                const completedResult = await client.query(
+                    `UPDATE orders
+                        SET order_status = 'COMPLETED'
+                      WHERE id = $1::int
+                      RETURNING id, table_id, session_id, parent_order_id,
+                                is_additional_order, order_status, decline_reason,
+                                total_amount, created_at`,
+                    [orderId]
+                );
+                updatedOrder = completedResult.rows[0];
+                autoCompleted = true;
+            }
+        }
+
+        let sessionClosed = false;
+        const finalStatus = String(updatedOrder.order_status || '').toUpperCase();
+        const terminalStatuses = ['COMPLETED', 'CANCELLED', 'DECLINED', 'REJECTED'];
+        if (updatedOrder.session_id && terminalStatuses.includes(finalStatus)) {
+            // Isara ang session kapag wala nang active na order. Hindi ito
+            // magsasara kung may PENDING/PREPARING/READY/SERVED pa.
+            const activeOrders = await client.query(
+                `SELECT COUNT(*) AS count
+                   FROM orders
+                  WHERE session_id = $1::int
+                    AND UPPER(order_status) NOT IN
+                        ('PAID', 'COMPLETED', 'CLOSED', 'SETTLED', 'CANCELLED', 'DECLINED', 'REJECTED')`,
+                [updatedOrder.session_id]
+            );
+
+            if (parseInt(activeOrders.rows[0].count, 10) === 0) {
+                const closedResult = await client.query(
+                    `UPDATE table_sessions
+                        SET session_status = 'CLOSED',
+                            closed_at = CURRENT_TIMESTAMP,
+                            bill_requested_at = NULL
+                      WHERE id = $1::int
+                        AND UPPER(session_status) IN ('ACTIVE', 'OPEN')
+                      RETURNING id`,
+                    [updatedOrder.session_id]
+                );
+                sessionClosed = closedResult.rows.length > 0;
+            }
+        }
 
         await client.query('COMMIT');
 
-        return { order: updatedOrder, previousStatus, shouldRestock };
+        return {
+            order: updatedOrder,
+            previousStatus,
+            shouldRestock,
+            autoCompleted,
+            sessionClosed
+        };
     } catch (error) {
         try {
             await client.query('ROLLBACK');

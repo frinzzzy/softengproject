@@ -368,6 +368,13 @@ const getOrderById = async (req, res) => {
                 o.created_at,
                 o.notes,
                 ${billState.readExpression('o')} AS bill_requested_at,
+                pay.payment_method,
+                pay.amount_due,
+                pay.amount_paid,
+                pay.change_given,
+                pay.discount_type,
+                pay.discount_amount,
+                pay.created_at AS paid_at,
                 COALESCE(
                     JSON_AGG(
                         JSON_BUILD_OBJECT(
@@ -403,8 +410,24 @@ const getOrderById = async (req, res) => {
             LEFT JOIN tables t ON o.table_id = t.id
             LEFT JOIN order_items oi ON o.id = oi.order_id
             LEFT JOIN menu_items m ON oi.menu_item_id = m.id
+            LEFT JOIN LATERAL (
+                SELECT p.payment_method,
+                       p.amount_due,
+                       p.amount_paid,
+                       p.change_given,
+                       p.discount_type,
+                       p.discount_amount,
+                       p.created_at
+                  FROM payments p
+                 WHERE p.order_id = o.id
+                   AND UPPER(p.status) = 'COMPLETED'
+                 ORDER BY p.created_at DESC
+                 LIMIT 1
+            ) pay ON TRUE
             WHERE o.id = $1::int OR o.client_order_id::text = $2
-            GROUP BY o.id, t.table_number;
+            GROUP BY o.id, t.table_number, pay.payment_method, pay.amount_due,
+                     pay.amount_paid, pay.change_given, pay.discount_type,
+                     pay.discount_amount, pay.created_at;
         `;
 
         const { rows } = await pool.query(query, [validNumericId, rawId]);
@@ -858,7 +881,14 @@ const getCustomerLiveOrders = async (req, res) => {
                     ) FILTER (WHERE oi.id IS NOT NULL), '[]'::json
                 ) AS items,
                 ${billState.readExpression('o', 'ts.bill_requested_at')} AS bill_requested_at,
-                ts.bill_requested_at AS session_bill_requested_at
+                ts.bill_requested_at AS session_bill_requested_at,
+                pay.payment_method,
+                pay.amount_due,
+                pay.amount_paid,
+                pay.change_given,
+                pay.discount_type,
+                pay.discount_amount,
+                pay.created_at AS paid_at
             FROM orders o
             LEFT JOIN tables t ON o.table_id = t.id
             LEFT JOIN table_sessions ts
@@ -866,6 +896,20 @@ const getCustomerLiveOrders = async (req, res) => {
                AND UPPER(ts.session_status) IN ('ACTIVE', 'OPEN')
             LEFT JOIN order_items oi ON o.id = oi.order_id
             LEFT JOIN menu_items m ON oi.menu_item_id = m.id
+            LEFT JOIN LATERAL (
+                SELECT p.payment_method,
+                       p.amount_due,
+                       p.amount_paid,
+                       p.change_given,
+                       p.discount_type,
+                       p.discount_amount,
+                       p.created_at
+                  FROM payments p
+                 WHERE p.order_id = o.id
+                   AND UPPER(p.status) = 'COMPLETED'
+                 ORDER BY p.created_at DESC
+                 LIMIT 1
+            ) pay ON TRUE
         `;
 
         const conditions = [];
@@ -892,7 +936,11 @@ const getCustomerLiveOrders = async (req, res) => {
             query += ` WHERE ` + conditions.join(' AND ');
         }
 
-        query += ` GROUP BY o.id, t.table_number, ts.bill_requested_at ORDER BY o.created_at DESC;`;
+        query += ` GROUP BY o.id, t.table_number, ts.bill_requested_at,
+                            pay.payment_method, pay.amount_due, pay.amount_paid,
+                            pay.change_given, pay.discount_type, pay.discount_amount,
+                            pay.created_at
+                   ORDER BY o.created_at DESC;`;
 
         const { rows } = await pool.query(query, values);
 
@@ -965,6 +1013,13 @@ const getRecentCustomerOrders = async (req, res) => {
                 o.created_at,
                 o.notes,
                 ${billState.readExpression('o')} AS bill_requested_at,
+                pay.payment_method,
+                pay.amount_due,
+                pay.amount_paid,
+                pay.change_given,
+                pay.discount_type,
+                pay.discount_amount,
+                pay.created_at AS paid_at,
                 COALESCE(
                     JSON_AGG(
                         JSON_BUILD_OBJECT(
@@ -981,8 +1036,24 @@ const getRecentCustomerOrders = async (req, res) => {
             LEFT JOIN tables t ON o.table_id = t.id
             LEFT JOIN order_items oi ON o.id = oi.order_id
             LEFT JOIN menu_items m ON oi.menu_item_id = m.id
+            LEFT JOIN LATERAL (
+                SELECT p.payment_method,
+                       p.amount_due,
+                       p.amount_paid,
+                       p.change_given,
+                       p.discount_type,
+                       p.discount_amount,
+                       p.created_at
+                  FROM payments p
+                 WHERE p.order_id = o.id
+                   AND UPPER(p.status) = 'COMPLETED'
+                 ORDER BY p.created_at DESC
+                 LIMIT 1
+            ) pay ON TRUE
             WHERE ${whereClause}
-            GROUP BY o.id, t.table_number
+            GROUP BY o.id, t.table_number, pay.payment_method, pay.amount_due,
+                     pay.amount_paid, pay.change_given, pay.discount_type,
+                     pay.discount_amount, pay.created_at
             ORDER BY o.created_at DESC
             LIMIT 50;
         `;
@@ -1231,6 +1302,16 @@ const updateOrderStatus = async (req, res) => {
                     status_changed_at: new Date().toISOString(),
                     message: `Order #${result.order.id} status is now ${result.order.order_status}`
                 });
+                if (result.sessionClosed) {
+                    eventHub.emitTableSessionClosed({
+                        session_id: result.order.session_id,
+                        table_id: result.order.table_id,
+                        status: 'COMPLETED',
+                        event_type: 'session_closed',
+                        status_changed_at: new Date().toISOString(),
+                        message: `Order #${result.order.id} settled. Table session #${result.order.session_id} closed.`
+                    });
+                }
             } catch (emitError) {
                 console.error('⚠️ [OrderStatus] Failed to emit order.status.updated event:', emitError?.message);
             }
@@ -1328,16 +1409,26 @@ const processOrderPayment = async (req, res) => {
 
         if (eventHub) {
             try {
+                const paidOrder = paymentResult.order || {};
                 eventHub.emitOrderPaid({
-                    order_id: paymentResult.order.id,
-                    session_id: paymentResult.order.session_id,
-                    table_id: paymentResult.order.table_id,
-                    parent_order_id: paymentResult.order.parent_order_id ?? null,
-                    is_additional_order: paymentResult.order.is_additional_order ?? null,
-                    status: 'COMPLETED',
+                    order_id: paidOrder.id,
+                    session_id: paidOrder.session_id,
+                    table_id: paidOrder.table_id,
+                    parent_order_id: paidOrder.parent_order_id ?? null,
+                    is_additional_order: paidOrder.is_additional_order ?? null,
+                    // Actual status: PENDING/PREPARING/READY kung early payment,
+                    // COMPLETED lang kapag SERVED na bago bayaran.
+                    status: paidOrder.order_status,
+                    order_status: paidOrder.order_status,
+                    payment_method: paymentResult.payment?.payment_method ?? null,
+                    amount_paid: paymentResult.payment?.amount_paid ?? null,
+                    change_given: paymentResult.payment?.change_given ?? null,
+                    discount_type: paymentResult.discount_breakdown?.discount_type ?? null,
+                    discount_amount: paymentResult.discount_breakdown?.discount_applied ?? null,
+                    paid_at: paymentResult.payment?.created_at ?? new Date().toISOString(),
                     event_type: 'paid',
                     status_changed_at: new Date().toISOString(),
-                    message: `Order #${paymentResult.order.id} has been paid and completed.`
+                    message: `Order #${paidOrder.id} has been paid.`
                 });
             } catch (emitError) {
                 console.error('⚠️ [Payment] Failed to emit order.paid event:', emitError?.message);
