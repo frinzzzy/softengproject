@@ -522,7 +522,17 @@ const getTableSessionBill = async (req, res) => {
                 t.table_number,
                 COALESCE(ts.session_status, 'CLOSED') AS session_status,
                 COALESCE(ts.bill_requested_at, NULL) AS bill_requested_at,
-                COALESCE(SUM(o.total_amount), 0) AS grand_total,
+                COALESCE(SUM(
+                    CASE
+                        WHEN EXISTS (
+                            SELECT 1
+                              FROM payments p
+                             WHERE p.order_id = o.id
+                               AND UPPER(p.status) = 'COMPLETED'
+                        ) THEN 0
+                        ELSE o.total_amount
+                    END
+                ), 0) AS grand_total,
                 COALESCE(
                     JSON_AGG(
                         JSON_BUILD_OBJECT(
@@ -534,6 +544,28 @@ const getTableSessionBill = async (req, res) => {
                             'is_additional_order', COALESCE(o.is_additional_order, FALSE),
                             'notes', o.notes,
                             'bill_requested_at', ${billState.readExpression('o', 'ts.bill_requested_at')},
+                            'payment_method', (
+                                SELECT p.payment_method
+                                  FROM payments p
+                                 WHERE p.order_id = o.id
+                                   AND UPPER(p.status) = 'COMPLETED'
+                                 ORDER BY p.created_at DESC
+                                 LIMIT 1
+                            ),
+                            'paid_at', (
+                                SELECT p.created_at
+                                  FROM payments p
+                                 WHERE p.order_id = o.id
+                                   AND UPPER(p.status) = 'COMPLETED'
+                                 ORDER BY p.created_at DESC
+                                 LIMIT 1
+                            ),
+                            'is_paid', EXISTS (
+                                SELECT 1
+                                  FROM payments p
+                                 WHERE p.order_id = o.id
+                                   AND UPPER(p.status) = 'COMPLETED'
+                            ),
                             'time', TO_CHAR(o.created_at, 'HH12:MI AM - Mon DD'),
                             'items', COALESCE(
                                 (
