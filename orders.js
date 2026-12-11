@@ -1740,6 +1740,31 @@ const requestBill = async (req, res) => {
 
         const activeSession = sessionRes.rows[0];
         const tableId = Number(activeSession.table_id);
+
+        // Option A: kung bayad na ang lahat ng active orders sa session,
+        // wala nang bill na dapat i-request.
+        const unpaidActiveRes = await client.query(
+            `SELECT COUNT(*) AS count
+               FROM orders o
+              WHERE o.session_id = $1::int
+                AND UPPER(o.order_status) IN ('PENDING', 'PREPARING', 'READY', 'SERVED', 'NEW')
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM payments p
+                     WHERE p.order_id = o.id
+                       AND UPPER(p.status) = 'COMPLETED'
+                )`,
+            [activeSession.id]
+        );
+
+        if (parseInt(unpaidActiveRes.rows[0].count, 10) === 0) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                message: 'All active tickets in this session are already paid. A new bill request is not allowed.'
+            });
+        }
+
         const previousRequestedAt = activeSession.bill_requested_at;
         const newOrderRes = await client.query(
             `SELECT EXISTS (
@@ -1777,7 +1802,13 @@ const requestBill = async (req, res) => {
                 COALESCE(SUM(o.total_amount), 0) AS grand_total
             FROM orders o
             WHERE o.session_id = $1::int
-              AND o.order_status IN ('PENDING', 'PREPARING', 'READY', 'SERVED', 'NEW');
+              AND o.order_status IN ('PENDING', 'PREPARING', 'READY', 'SERVED', 'NEW')
+              AND NOT EXISTS (
+                  SELECT 1
+                    FROM payments p
+                   WHERE p.order_id = o.id
+                     AND UPPER(p.status) = 'COMPLETED'
+              );
         `;
 
         const billSummaryRes = await client.query(billSummaryQuery, [activeSession.id]);
@@ -1798,7 +1829,13 @@ const requestBill = async (req, res) => {
                 `UPDATE orders
                     SET bill_requested_at = COALESCE(bill_requested_at, clock_timestamp())
                   WHERE session_id = $1::int
-                    AND UPPER(order_status) IN ('PENDING', 'PREPARING', 'READY', 'SERVED', 'NEW')`,
+                    AND UPPER(order_status) IN ('PENDING', 'PREPARING', 'READY', 'SERVED', 'NEW')
+                    AND NOT EXISTS (
+                        SELECT 1
+                          FROM payments p
+                         WHERE p.order_id = orders.id
+                           AND UPPER(p.status) = 'COMPLETED'
+                    )`,
                 [activeSession.id]
             );
             markedTicketCount = marked.rowCount;
@@ -1954,6 +1991,28 @@ const requestOrderBill = async (req, res) => {
             });
         }
 
+        const ticketRootId = Number(order.parent_order_id ?? order.id);
+
+        // Option A: bayad na ang ticket — hindi na ito pwedeng mag-request ng
+        // bagong bill kahit active pa ang kitchen status.
+        const paidRes = await client.query(
+            `SELECT p.id
+               FROM payments p
+               JOIN orders o ON o.id = p.order_id
+              WHERE (o.id = $1::int OR o.parent_order_id = $1::int)
+                AND UPPER(p.status) = 'COMPLETED'
+              LIMIT 1`,
+            [ticketRootId]
+        );
+
+        if (paidRes.rows.length > 0) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({
+                success: false,
+                message: `Ticket #${ticketRootId} is already paid. A new bill request is not allowed.`
+            });
+        }
+
         if (['COMPLETED', 'CANCELLED', 'DECLINED', 'PAID'].includes(String(order.order_status || '').toUpperCase())) {
             await client.query('ROLLBACK');
             return res.status(409).json({
@@ -1961,8 +2020,6 @@ const requestOrderBill = async (req, res) => {
                 message: 'This ticket can no longer request a bill.'
             });
         }
-
-        const ticketRootId = Number(order.parent_order_id ?? order.id);
 
         const updated = await client.query(
             `UPDATE orders
@@ -2120,6 +2177,25 @@ const reopenOrderBill = async (req, res) => {
 
         const order = orderRes.rows[0];
         const ticketRootId = Number(order.parent_order_id ?? order.id);
+
+        // Option A: bawal i-reopen ang bayad nang ticket. Kahit PREPARING pa
+        // ito sa kitchen, settled na ang bayad — kailangang bagong order.
+        const paidRes = await pool.query(
+            `SELECT p.id
+               FROM payments p
+               JOIN orders o ON o.id = p.order_id
+              WHERE (o.id = $1::int OR o.parent_order_id = $1::int)
+                AND UPPER(p.status) = 'COMPLETED'
+              LIMIT 1`,
+            [ticketRootId]
+        );
+
+        if (paidRes.rows.length > 0) {
+            return res.status(409).json({
+                success: false,
+                message: `Ticket #${ticketRootId} is already paid. Reopening the bill is not allowed.`
+            });
+        }
 
         const cleared = await pool.query(
             `UPDATE orders

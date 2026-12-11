@@ -1,4 +1,5 @@
 const pool = require('./db');
+const billState = require('./billState');
 
 const computeStatutoryDiscount = (grossAmount, isEligible) => {
     if (!isEligible) {
@@ -190,6 +191,36 @@ const processOrderPayment = async ({
         );
 
         const updatedOrder = updatedOrderRes.rows[0];
+
+        // Option A: bayad na ang ticket, kaya alisin ang bill-request marker.
+        // Para hindi na ito lumabas bilang "bill requested" at hindi ma-reopen.
+        if (billState.isAvailable()) {
+            await client.query(
+                `UPDATE orders
+                    SET bill_requested_at = NULL
+                  WHERE id = $1::int`,
+                [orderId]
+            );
+
+            if (order.session_id) {
+                const pendingBills = await client.query(
+                    `SELECT COUNT(*) AS count
+                       FROM orders
+                      WHERE session_id = $1::int
+                        AND bill_requested_at IS NOT NULL`,
+                    [order.session_id]
+                );
+
+                if (parseInt(pendingBills.rows[0].count, 10) === 0) {
+                    await client.query(
+                        `UPDATE table_sessions
+                            SET bill_requested_at = NULL
+                          WHERE id = $1::int`,
+                        [order.session_id]
+                    );
+                }
+            }
+        }
 
         if (order.session_id) {
             // Bilangin lahat ng session orders — kasama ang kasalukuyan.
